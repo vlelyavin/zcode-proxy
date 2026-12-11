@@ -3,3 +3,7 @@ config.json
 device-id
 *.log
 .DS_Store
+
+# local backups
+*.bak
+bench-*.json

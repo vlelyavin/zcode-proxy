@@ -8,6 +8,48 @@ import { MESSAGES_PATH, UPSTREAM_ORIGIN, BALANCE_PATH, requestHeaders, balanceHe
 
 const MAX_BODY = 48 * 1024 * 1024;
 
+// Собирает SSE-поток апстрима в одно сообщение для клиентов, которые просят stream:false.
+async function collectStream(up) {
+  const decoder = new TextDecoder();
+  const reader = up.body.getReader();
+  const out = { text: "", toolCalls: [], usage: null, finish: null };
+  let current = null;
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).replace(/\r$/, "");
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const raw = line.slice(5).trim();
+      if (!raw || raw === "[DONE]") continue;
+      let ev;
+      try {
+        ev = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+        current = { id: ev.content_block.id, name: ev.content_block.name, args: "" };
+        out.toolCalls.push(current);
+      } else if (ev.type === "content_block_delta") {
+        const d = ev.delta || {};
+        if (d.type === "text_delta") out.text += d.text || "";
+        else if (d.type === "input_json_delta" && current) current.args += d.partial_json || "";
+      } else if (ev.type === "message_delta") {
+        if (ev.delta?.stop_reason) out.finish = ev.delta.stop_reason;
+        if (ev.usage) out.usage = ev.usage;
+      } else if (ev.type === "error") {
+        out.text += `\n[upstream error: ${ev.error?.message || "unknown"}]`;
+      }
+    }
+  }
+  return out;
+}
+
 export function createServer(cfg) {
   const preamble = loadPreamble(cfg.preamblePath || undefined);
   const state = { inflight: 0, queue: [] };
@@ -115,13 +157,26 @@ export function createServer(cfg) {
         return fail(res, up.status, `zcode upstream ${up.status}: ${detail}`);
       }
 
-      if (oai.stream === false) {
-        const payload = await up.json();
+      const contentType = up.headers.get("content-type") || "";
+      if (!contentType.includes("text/event-stream")) {
+        // Апстрим вместо SSE вернул JSON-конверт. Это бизнес-ошибка (нет баланса,
+        // лимит, блокировка) - раньше она молча превращалась в пустой успешный ответ.
+        const payload = await up.json().catch(() => null);
         done();
-        const text = (payload.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
-        const toolCalls = (payload.content || [])
-          .filter((b) => b.type === "tool_use")
-          .map((b, i) => ({ index: i, id: b.id, type: "function", function: { name: b.name, arguments: JSON.stringify(b.input || {}) } }));
+        const code = payload && typeof payload.code === "number" ? payload.code : null;
+        const msg = payload?.msg || payload?.message || "no event stream";
+        return fail(res, code === 1005 ? 429 : 502, `zcode upstream ${code ?? "?"}: ${msg}`);
+      }
+
+      if (oai.stream === false) {
+        const collected = await collectStream(up);
+        done();
+        const toolCalls = collected.toolCalls.map((t, i) => ({
+          index: i,
+          id: t.id,
+          type: "function",
+          function: { name: t.name, arguments: t.args || "{}" },
+        }));
         return json(res, 200, {
           id: "chatcmpl-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24),
           object: "chat.completion",
@@ -130,14 +185,14 @@ export function createServer(cfg) {
           choices: [
             {
               index: 0,
-              message: { role: "assistant", content: text || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
-              finish_reason: toolCalls.length ? "tool_calls" : "stop",
+              message: { role: "assistant", content: collected.text || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
+              finish_reason: toolCalls.length ? "tool_calls" : collected.finish === "max_tokens" ? "length" : "stop",
             },
           ],
           usage: {
-            prompt_tokens: payload.usage?.input_tokens ?? 0,
-            completion_tokens: payload.usage?.output_tokens ?? 0,
-            total_tokens: (payload.usage?.input_tokens ?? 0) + (payload.usage?.output_tokens ?? 0),
+            prompt_tokens: collected.usage?.input_tokens ?? 0,
+            completion_tokens: collected.usage?.output_tokens ?? 0,
+            total_tokens: (collected.usage?.input_tokens ?? 0) + (collected.usage?.output_tokens ?? 0),
           },
         });
       }
@@ -223,12 +278,36 @@ export function createServer(cfg) {
             signal: AbortSignal.timeout(20000),
           });
           const data = await r.json();
-          const buckets = (data?.data?.balances || []).map((b) => ({
-            plan: b.plan_id,
-            remaining: b.remaining_units,
-            total: b.total_units,
-            expires_at: b.expires_at,
-          }));
+          // Клиент 4.x отвечает планами с entitlements, а не готовыми balances.
+          // Берём грант из entitlement и, если сервер уже отдал расход, остаток из balances.
+          const plans = data?.data?.plans || [];
+          const balances = data?.data?.balances || [];
+          const byEntitlement = new Map(
+            balances.map((b) => [b.entitlement_id || b.plan_id, b]),
+          );
+          const buckets = plans.length
+            ? plans.flatMap((p) =>
+                (p.entitlements || []).map((e) => {
+                  const used = byEntitlement.get(e.entitlement_id) || {};
+                  return {
+                    plan: p.plan_id,
+                    name: p.name,
+                    status: p.status,
+                    model: e.show_name,
+                    capabilities: e.capabilities,
+                    remaining: used.remaining_units ?? e.grant_units,
+                    total: e.grant_units,
+                    effective_at: e.effective_at,
+                    expires_at: p.ends_at,
+                  };
+                }),
+              )
+            : balances.map((b) => ({
+                plan: b.plan_id,
+                remaining: b.remaining_units,
+                total: b.total_units,
+                expires_at: b.expires_at,
+              }));
           json(res, 200, { inflight: state.inflight, queued: state.queue.length, buckets });
         } catch (e) {
           json(res, 502, { error: String(e?.message || e) });

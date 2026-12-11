@@ -66,3 +66,28 @@ test("fallback secret is stable and platform-scoped", () => {
   assert.equal(credentialSecret({}), `zcode-credential-fallback:${os.platform()}:${os.homedir()}:${os.userInfo().username}`);
   assert.equal(credentialSecret({ ZCODE_CREDENTIAL_SECRET: "  custom  " }), "custom");
 });
+
+function encryptV2(value, key, source = "env") {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const data = Buffer.concat([c.update(value, "utf8"), c.final()]);
+  const keyId = crypto.createHash("sha256").update(key).digest("hex").slice(0, 24);
+  return `enc:v2:${source}:${keyId}:${iv.toString("base64url")}.${c.getAuthTag().toString("base64url")}.${data.toString("base64url")}`;
+}
+
+test("v2 env round-trips through the managed secret file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zc-"));
+  const secret = "t".repeat(43);
+  fs.writeFileSync(path.join(dir, "credential-secret"), secret, { mode: 0o600 });
+  const file = path.join(dir, "credentials.json");
+  const v2Key = crypto.createHash("sha256").update(secret).digest();
+  fs.writeFileSync(file, JSON.stringify({ zcodejwttoken: encryptV2(jwt, v2Key) }));
+  assert.equal(readJwt({ credentialsPath: file }), jwt);
+});
+
+test("v2 os without a secret is rejected with a clear message", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zc-"));
+  const file = path.join(dir, "credentials.json");
+  fs.writeFileSync(file, JSON.stringify({ zcodejwttoken: encryptV2(jwt, key, "os") }));
+  assert.throws(() => readJwt({ credentialsPath: file }), /OS keyring/);
+});
